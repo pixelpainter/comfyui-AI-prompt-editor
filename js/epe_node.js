@@ -16231,8 +16231,18 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
 
   const orig = app.graphToPrompt;
   app.graphToPrompt = function () {
+    const pendingWrites = [];
     try {
-      const rootGraph = (app.canvas?._graph_stack?.length > 0) ? app.canvas._graph_stack[0] : (this.graph || app.graph);
+      // Prefer the explicit root graph API used by current ComfyUI, then the
+      // graph supplied to graphToPrompt(). Keep the canvas-stack/app.graph
+      // fallbacks for older frontend versions.
+      const promptGraph = arguments[0];
+      const rootGraph = promptGraph?.rootGraph
+        || promptGraph
+        || app.rootGraph
+        || (app.canvas?._graph_stack?.length > 0 ? app.canvas._graph_stack[0] : null)
+        || this.graph
+        || app.graph;
       _epeForEachNode(rootGraph, (n) => {
         const isEpe = (n.type === "EPENode" || n.comfyClass === "EPENode");
         if (!isEpe) return;
@@ -16250,11 +16260,56 @@ function _epeOpenEPEStandalone(_epeOwnerNode) {
         if (typeof n._epeGetPrompt === "function") text = n._epeGetPrompt();
         else if (n.properties && typeof n.properties.epe_prompt === "string") text = n.properties.epe_prompt;
         for (const t of targets) {
-          try { _epeApplyToTarget(t, text); } catch (_e) {}
+          try {
+            const resolved = _epeResolveTargetWidget(t);
+            if (!resolved || !_epeApplyToTarget(t, text)) {
+              console.warn("[EPE] Wireless target could not be resolved:", t?.bind);
+              continue;
+            }
+            // Retain a queue-time write as a fallback for frontend versions
+            // that serialize widgets directly. Newer ComfyUI builds resolve
+            // promoted subgraph inputs from their widget-value store after
+            // serializing the underlying node widget, so the live widget write
+            // above alone can be overwritten during graphToPrompt().
+            pendingWrites.push({
+              nodeId: resolved.nodeKey,
+              inputName: resolved.widget.name || t.bindWidgetName,
+              text,
+            });
+          } catch (e) {
+            console.warn("[EPE] Wireless target injection failed:", t?.bind, e);
+          }
         }
       });
-    } catch (_e) {}
-    return orig.apply(this, arguments);
+    } catch (e) {
+      console.warn("[EPE] Wireless injection failed before prompt serialization:", e);
+    }
+    const applySerializedWrites = (prompt) => {
+      const output = prompt && prompt.output;
+      for (const write of pendingWrites) {
+        const node = output && output[write.nodeId];
+        if (!node || !node.inputs || !write.inputName ||
+            !Object.prototype.hasOwnProperty.call(node.inputs, write.inputName)) {
+          console.warn("[EPE] Wireless target is absent from serialized prompt:",
+            write.nodeId + ":" + write.inputName);
+          continue;
+        }
+        // A connected input is serialized as [originNodeId, outputSlot].
+        // Wireless text must never replace that graph link.
+        if (Array.isArray(node.inputs[write.inputName])) continue;
+        if (typeof node.inputs[write.inputName] !== "string") {
+          console.warn("[EPE] Wireless target did not serialize as a text input:",
+            write.nodeId + ":" + write.inputName);
+          continue;
+        }
+        node.inputs[write.inputName] = write.text;
+      }
+      return prompt;
+    };
+    const result = orig.apply(this, arguments);
+    return result && typeof result.then === "function"
+      ? result.then(applySerializedWrites)
+      : applySerializedWrites(result);
   };
 })();
 
